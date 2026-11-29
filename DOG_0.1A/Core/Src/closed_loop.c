@@ -166,16 +166,27 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
     c->committed=f.seq;c->state=CL_COMMITTED;return CL_OK;
 }
 void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
-    unsigned i;uint32_t late,slots,cycle;
+    unsigned i;uint32_t late,slots,cycle,action_age;
     if(!c->session || c->state==CL_FAULT) return;
     if(c->wire_flags==CL_LIVE && !c->live_armed) return;
     if(!healthy(c,now)) { (void)fail(c,CL_HEALTH);return; }
     if((c->state==CL_PREPARING || c->state==CL_PREPARED) && due(now,c->deadline_us)) {
         c->missed++;(void)fail(c,CL_DEADLINE);return;
     }
-    if(c->has_active && now-c->last_dispatch_us>=c->watchdog_us) {
-        /* A new committed frame may refresh ONLY after actual shadow dispatch below. */
-        if(c->state!=CL_COMMITTED || now!=c->next_tick) {
+    action_age=now-c->last_dispatch_us;
+    if(c->has_active && action_age>=c->watchdog_us) {
+        /* A missed period may HOLD the previous target without resending it or
+           refreshing last_dispatch_us. At the watchdog boundary, permit ONLY a
+           committed action for the current due tick, within the normal dispatch
+           tolerance AND watchdog+tolerance. Exact timer equality is not required.
+           With defaults: one missing 20 ms frame may recover at 40 ms + <=200 us;
+           without that committed action, fault at 40 ms (no blanket grace period).
+           A future/stale commitment or a long polling stall cannot revive output.
+           Subtract after the >= check to avoid overflow in watchdog+tolerance. */
+        if(c->state!=CL_COMMITTED || c->pending_cycle!=c->next_cycle ||
+           c->apply_us!=c->next_tick || !due(now,c->next_tick) ||
+           now-c->next_tick>c->lateness_us ||
+           action_age-c->watchdog_us>c->lateness_us) {
             (void)fail(c,CL_WATCHDOG);return;
         }
     }
@@ -184,6 +195,9 @@ void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
     c->next_tick+=slots*CL_PERIOD_US;c->next_cycle+=slots;c->missed+=slots-1;
     if(late>c->lateness_us) { c->missed++;(void)fail(c,CL_DEADLINE);return; }
     if(c->state!=CL_COMMITTED) {
+        /* No transaction for this tick: count once, retain the active target and
+           its original watchdog age. Partial PREPARE/COMMIT timeouts above are
+           transaction failures (CL_DEADLINE), not recoverable missing frames. */
         c->missed++;if(c->has_active) c->state=CL_HOLD;return;
     }
     if(c->pending_cycle!=cycle || !enqueue) { (void)fail(c,CL_STATE);return; }
@@ -195,6 +209,8 @@ void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
         c->enqueue_mask|=(uint16_t)(1u<<i);
     }
     memcpy(c->active,c->pending,78);c->has_active=1;c->parts_mask=0;
+    /* Only complete enqueue success refreshes the dispatch-age watchdog.
+       CAN TX evidence remains separate; queue failure above cannot feed it. */
     c->last_dispatch_us=now;c->dispatched=c->pending_seq;c->state=CL_ACTIVE;
 }
 void cl_note_tx(cl_context *c,uint32_t seq,uint8_t entry) {
