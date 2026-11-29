@@ -400,6 +400,16 @@
               <FilePath>../Core/Src/main.c</FilePath>
             </File>
             <File>
+              <FileName>closed_loop.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/closed_loop.c</FilePath>
+            </File>
+            <File>
+              <FileName>closed_loop_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/closed_loop_port.c</FilePath>
+            </File>
+            <File>
               <FileName>gpio.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/gpio.c</FilePath>

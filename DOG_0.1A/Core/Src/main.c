@@ -23,6 +23,7 @@
 #include "fdcan.h"
 #include "spi.h"
 #include "gpio.h"
+#include "closed_loop_port.h"
 
 
 /* Private includes ----------------------------------------------------------*/
@@ -429,6 +430,9 @@ static void parse_motor_feedback(uint32_t ext_id, const uint8_t data[8])
     g_motors[slot].online     = 1;
     g_motors[slot].last_ms    = HAL_GetTick();
     g_motors[slot].rx_count++;
+#if CL_SHADOW_BENCH
+    cl_port_feedback((uint8_t)slot, fault);
+#endif
 }
 
 static void fill_one_motor_snapshot(motor_snapshot_t *dst, const motor_state_t *src, uint32_t now_ms)
@@ -637,6 +641,12 @@ int main(void)
 
   HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
   HAL_FDCAN_ActivateNotification(&hfdcan2, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
+
+#if CL_SHADOW_BENCH
+  /* Explicit bench build bypasses ALL legacy motor/report commands. */
+  cl_port_start(BOARD_TAG);
+  for (;;) { cl_port_poll(); }
+#endif
 
   memset(rxbuff, 0, sizeof(rxbuff));
   memset(txbuff, 0, sizeof(txbuff));
