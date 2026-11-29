@@ -45,7 +45,8 @@ size_t cl_context_size(void) { return sizeof(cl_context); }
 void cl_init(cl_context *c,uint8_t board,uint64_t boot) {
     memset(c,0,sizeof(*c));c->board=board;c->boot=boot;
     c->wire_flags=CL_SHADOW;c->selected_mask=63;
-    c->watchdog_us=40000;c->feedback_max_age_us=60000;c->lateness_us=200;
+    c->watchdog_us=2u*CL_PERIOD_US+CL_WATCHDOG_GRACE_US;
+    c->feedback_max_age_us=60000;c->lateness_us=CL_DISPATCH_LATENESS_US;
 }
 void cl_health(cl_context *c,uint16_t mask,const uint32_t stamps[6],uint8_t off,uint8_t locked) {
     c->feedback_mask=mask;c->bus_off=off;c->clock_locked=locked;
@@ -166,7 +167,7 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
     c->committed=f.seq;c->state=CL_COMMITTED;return CL_OK;
 }
 void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
-    unsigned i;uint32_t late,slots,cycle,action_age;
+    unsigned i;uint32_t late,slots,cycle,scheduled,action_age;
     if(!c->session || c->state==CL_FAULT) return;
     if(c->wire_flags==CL_LIVE && !c->live_armed) return;
     if(!healthy(c,now)) { (void)fail(c,CL_HEALTH);return; }
@@ -175,23 +176,16 @@ void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
     }
     action_age=now-c->last_dispatch_us;
     if(c->has_active && action_age>=c->watchdog_us) {
-        /* A missed period may HOLD the previous target without resending it or
-           refreshing last_dispatch_us. At the watchdog boundary, permit ONLY a
-           committed action for the current due tick, within the normal dispatch
-           tolerance AND watchdog+tolerance. Exact timer equality is not required.
-           With defaults: one missing 20 ms frame may recover at 40 ms + <=200 us;
-           without that committed action, fault at 40 ms (no blanket grace period).
-           A future/stale commitment or a long polling stall cannot revive output.
-           Subtract after the >= check to avoid overflow in watchdog+tolerance. */
-        if(c->state!=CL_COMMITTED || c->pending_cycle!=c->next_cycle ||
-           c->apply_us!=c->next_tick || !due(now,c->next_tick) ||
-           now-c->next_tick>c->lateness_us ||
-           action_age-c->watchdog_us>c->lateness_us) {
-            (void)fail(c,CL_WATCHDOG);return;
-        }
+        /* Independent elapsed-time limit: no exact tick or COMMIT exception.
+           Default 45 ms = two 20 ms periods + 5 ms finite grace. Missing the
+           first period enters HOLD; a valid next-cycle action may recover with
+           normal scheduling jitter. If both periods are absent, HOLD ends at
+           45 ms, even with STATUS traffic or a future COMMIT. Only successful
+           dispatch below resets this age. No output may revive after timeout. */
+        (void)fail(c,CL_WATCHDOG);return;
     }
     if(!due(now,c->next_tick)) return;
-    late=now-c->next_tick;slots=late/CL_PERIOD_US+1;cycle=c->next_cycle;
+    scheduled=c->next_tick;late=now-scheduled;slots=late/CL_PERIOD_US+1;cycle=c->next_cycle;
     c->next_tick+=slots*CL_PERIOD_US;c->next_cycle+=slots;c->missed+=slots-1;
     if(late>c->lateness_us) { c->missed++;(void)fail(c,CL_DEADLINE);return; }
     if(c->state!=CL_COMMITTED) {
@@ -200,7 +194,7 @@ void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
            transaction failures (CL_DEADLINE), not recoverable missing frames. */
         c->missed++;if(c->has_active) c->state=CL_HOLD;return;
     }
-    if(c->pending_cycle!=cycle || !enqueue) { (void)fail(c,CL_STATE);return; }
+    if(c->pending_cycle!=cycle || c->apply_us!=scheduled || !enqueue) { (void)fail(c,CL_STATE);return; }
     c->enqueue_mask=0;c->tx_mask=0;
     for(i=0;i<6;i++) {
         const uint8_t *p=c->pending+13*i;
