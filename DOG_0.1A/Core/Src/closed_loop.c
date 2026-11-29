@@ -1,5 +1,6 @@
 #include "closed_loop.h"
 #include <string.h>
+#include <math.h>
 
 static uint16_t r16(const uint8_t *p) { return (uint16_t)(p[0]|((uint16_t)p[1]<<8)); }
 static uint32_t r32(const uint8_t *p) {
@@ -43,6 +44,7 @@ void cl_encode(uint8_t p[CL_FRAME_SIZE],const cl_frame *f) {
 size_t cl_context_size(void) { return sizeof(cl_context); }
 void cl_init(cl_context *c,uint8_t board,uint64_t boot) {
     memset(c,0,sizeof(*c));c->board=board;c->boot=boot;
+    c->wire_flags=CL_SHADOW;c->selected_mask=63;
     c->watchdog_us=40000;c->feedback_max_age_us=60000;c->lateness_us=200;
 }
 void cl_health(cl_context *c,uint16_t mask,const uint32_t stamps[6],uint8_t off,uint8_t locked) {
@@ -60,6 +62,14 @@ static int fail(cl_context *c,int error) {
     if(c->session) { c->state=CL_FAULT;c->fault=(uint8_t)error;c->parts_mask=0; }
     return error;
 }
+void cl_fault(cl_context *c,uint8_t error) { (void)fail(c,error); }
+void cl_live_mode(cl_context *c) { c->wire_flags=CL_LIVE;c->selected_mask=0; }
+int cl_live_arm(cl_context *c,uint16_t mask,const float centers[6]) {
+    unsigned i;
+    if(c->wire_flags!=CL_LIVE || c->state!=CL_READY || c->live_armed || mask>63) return CL_STATE;
+    for(i=0;i<6;i++) if(!isfinite(centers[i])) return CL_COMMAND;
+    memcpy(c->center,centers,sizeof(c->center));c->selected_mask=mask;c->live_armed=1;return CL_OK;
+}
 static int command_valid(const cl_context *c) {
     unsigned i;uint16_t seen=0;
     for(i=0;i<6;i++) {
@@ -69,6 +79,17 @@ static int command_valid(const cl_context *c) {
         if((id>>24)!=1u || joint<1u || joint>3u || group<first || group>first+1u ||
            p[0]!=(uint8_t)(group-first+1u)) return 0;
         slot=(uint8_t)((group-first)*3u+joint-1u);
+        if(c->wire_flags==CL_LIVE) {
+            float q=((p[5]*256u+p[6])*25.14f/65535.0f)-12.57f;
+            float v=((p[7]*256u+p[8])*88.0f/65535.0f)-44.0f;
+            float kp=(p[9]*256u+p[10])*500.0f/65535.0f;
+            float kd=(p[11]*256u+p[12])*5.0f/65535.0f;
+            float tq=((id>>8)&65535u)*34.0f/65535.0f-17.0f;
+            /* Bench-only bounds, independent of formal policy PD. Enforce canonical
+               order so masks/TX markers always identify the same motor. */
+            if(slot!=i || fabsf(q-c->center[slot])>0.15f || fabsf(v)>0.201f ||
+               kp>5.001f || kd>0.501f || fabsf(tq)>0.501f) return 0;
+        }
         if(seen&(1u<<slot)) return 0;
         seen|=(uint16_t)(1u<<slot);
     }
@@ -80,7 +101,7 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
     if(f.board!=c->board) return fail(c,CL_BAD_FRAME);
     c->request_seq=f.seq;c->last_rx_us=now;
     /* No caller can remove the shadow-only interlock, including an OPEN flag. */
-    if(f.flags!=CL_SHADOW) return fail(c,CL_NO_OUTPUT);
+    if(f.flags!=c->wire_flags) return fail(c,CL_NO_OUTPUT);
     if(f.op==CL_HELLO || f.op==CL_STATUS) {
         if(f.length || f.parts || f.part) return fail(c,CL_BAD_FRAME);
         return CL_OK; /* Never refresh watchdog or clear faults. */
@@ -93,12 +114,17 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
         c->session=f.session;c->highest_session=f.session;c->next_tick=f.apply_us;
         c->next_cycle=1;c->received=c->prepared=c->committed=c->dispatched=0;
         c->parts_mask=0;c->has_active=0;c->fault=0;c->state=CL_READY;
+        c->live_armed=0;
         c->enqueue_mask=c->tx_mask=0;return CL_OK;
+    }
+    if(c->wire_flags==CL_LIVE && f.op==CL_DISARM && !c->session && !f.session && !f.length) {
+        c->state=CL_DISARMED;c->fault=0;c->live_armed=0;return CL_OK;
     }
     if(!c->session || f.session!=c->session) return fail(c,CL_SESSION);
     if(f.op==CL_DISARM) {
         if(f.length || f.part || f.parts) return fail(c,CL_BAD_FRAME);
         c->session=0;c->state=CL_DISARMED;c->fault=0;c->parts_mask=0;c->has_active=0;
+        c->live_armed=0;
         return CL_OK; /* Explicit re-open with a new session is required. */
     }
     if(c->state==CL_FAULT) return CL_STATE;
@@ -108,6 +134,7 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
         c->parts_mask=0;c->state=c->has_active?CL_HOLD:CL_READY;return CL_OK;
     }
     if(f.op!=CL_PREPARE && f.op!=CL_COMMIT) return fail(c,CL_BAD_FRAME);
+    if(c->wire_flags==CL_LIVE && !c->live_armed) return fail(c,CL_NO_OUTPUT);
     if(!healthy(c,now)) return fail(c,CL_HEALTH);
     if(f.cycle!=c->next_cycle || f.apply_us!=c->next_tick ||
        !newer(f.deadline_us,now) || !newer(f.apply_us,f.deadline_us) ||
@@ -141,6 +168,7 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
 void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
     unsigned i;uint32_t late,slots,cycle;
     if(!c->session || c->state==CL_FAULT) return;
+    if(c->wire_flags==CL_LIVE && !c->live_armed) return;
     if(!healthy(c,now)) { (void)fail(c,CL_HEALTH);return; }
     if((c->state==CL_PREPARING || c->state==CL_PREPARED) && due(now,c->deadline_us)) {
         (void)fail(c,CL_DEADLINE);return;
@@ -162,6 +190,7 @@ void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
     c->enqueue_mask=0;c->tx_mask=0;
     for(i=0;i<6;i++) {
         const uint8_t *p=c->pending+13*i;
+        if(!(c->selected_mask&(1u<<i))) continue;
         if(enqueue(user,p[0],r32(p+1),p+5)!=0) { (void)fail(c,CL_CAN_QUEUE);return; }
         c->enqueue_mask|=(uint16_t)(1u<<i);
     }
@@ -174,11 +203,11 @@ void cl_note_tx(cl_context *c,uint32_t seq,uint8_t entry) {
 }
 void cl_response(const cl_context *c,uint8_t out[CL_FRAME_SIZE],uint32_t now) {
     cl_frame f;unsigned i;uint32_t age=0;
-    memset(&f,0,sizeof(f));f.op=0x80u|CL_STATUS;f.board=c->board;f.flags=CL_SHADOW;
+    memset(&f,0,sizeof(f));f.op=0x80u|CL_STATUS;f.board=c->board;f.flags=c->wire_flags;
     f.session=c->session;f.seq=c->request_seq;f.cycle=c->next_cycle;
     f.apply_us=c->last_rx_us;f.deadline_us=now;f.digest=c->digest;f.length=52;
     w64(f.payload,c->boot);f.payload[8]=c->state;f.payload[9]=c->fault;
-    w16(f.payload+10,CL_CAP_SHADOW_ONLY|CL_CAP_FRAGMENTED);
+    w16(f.payload+10,(c->wire_flags==CL_LIVE?4u:CL_CAP_SHADOW_ONLY)|CL_CAP_FRAGMENTED);
     w32(f.payload+12,c->received);w32(f.payload+16,c->prepared);
     w32(f.payload+20,c->committed);w32(f.payload+24,c->dispatched);
     w32(f.payload+28,c->next_cycle);w32(f.payload+32,c->next_tick);

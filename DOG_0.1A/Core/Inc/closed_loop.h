@@ -7,6 +7,7 @@
 #define CL_PAYLOAD_SIZE 52u
 #define CL_PERIOD_US 20000u
 #define CL_SHADOW 1u
+#define CL_LIVE 2u
 #define CL_CAP_SHADOW_ONLY 1u
 #define CL_CAP_FRAGMENTED 2u
 
@@ -37,6 +38,9 @@ typedef struct {
     uint32_t rejected, missed, watchdog_us, feedback_max_age_us, lateness_us;
     uint32_t feedback_us[6];
     uint8_t pending[78], active[78], has_active;
+    uint8_t wire_flags, live_armed;
+    uint16_t selected_mask;
+    float center[6];
 } cl_context;
 
 /* This callback is a SIMULATED queue only. No physical adapter is shipped. */
@@ -53,4 +57,7 @@ void cl_response(const cl_context *, uint8_t out[CL_FRAME_SIZE], uint32_t now_us
 void cl_tick(cl_context *, uint32_t now_us, cl_shadow_enqueue, void *);
 /* TX evidence is separate from enqueue evidence; stale notifications ignored. */
 void cl_note_tx(cl_context *, uint32_t seq, uint8_t entry);
+void cl_live_mode(cl_context *);
+int cl_live_arm(cl_context *, uint16_t mask, const float centers[6]);
+void cl_fault(cl_context *, uint8_t error);
 #endif

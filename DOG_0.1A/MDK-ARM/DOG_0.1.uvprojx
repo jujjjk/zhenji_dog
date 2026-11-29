@@ -405,6 +405,11 @@
               <FilePath>../Core/Src/closed_loop.c</FilePath>
             </File>
             <File>
+              <FileName>closed_loop_live.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/closed_loop_live.c</FilePath>
+            </File>
+            <File>
               <FileName>closed_loop_port.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/closed_loop_port.c</FilePath>

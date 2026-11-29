@@ -24,6 +24,7 @@
 #include "spi.h"
 #include "gpio.h"
 #include "closed_loop_port.h"
+#include "closed_loop_live.h"
 
 
 /* Private includes ----------------------------------------------------------*/
@@ -636,12 +637,20 @@ int main(void)
 // 推荐：只在 main 里 Start 一次。
   fdcan_accept_all_rx();
 
+#if CL_LIVE_BENCH
+  cl_live_can_init();
+#endif
+
   HAL_FDCAN_Start(&hfdcan1);
   HAL_FDCAN_Start(&hfdcan2);
 
   HAL_FDCAN_ActivateNotification(&hfdcan1, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
   HAL_FDCAN_ActivateNotification(&hfdcan2, FDCAN_IT_RX_FIFO0_NEW_MESSAGE, 0);
 
+#if CL_LIVE_BENCH
+  cl_live_start(BOARD_TAG);
+  for (;;) { cl_live_poll(); }
+#endif
 #if CL_SHADOW_BENCH
   /* Explicit bench build bypasses ALL legacy motor/report commands. */
   cl_port_start(BOARD_TAG);
@@ -806,6 +815,10 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         memcpy((void *)g_last_data, data, 8);
 
         if (rxHeader.IdType == FDCAN_EXTENDED_ID) {
+#if CL_LIVE_BENCH
+            if(rxHeader.DataLength == FDCAN_DLC_BYTES_8)
+                cl_live_rx(hfdcan == &hfdcan1 ? 1 : 2, rxHeader.Identifier, data);
+#endif
             parse_motor_feedback(rxHeader.Identifier, data);
         }
     }
