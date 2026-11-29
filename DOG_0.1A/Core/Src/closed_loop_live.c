@@ -3,9 +3,13 @@
 #include "closed_loop_live.h"
 #if CL_LIVE_BENCH
 #include "closed_loop.h"
+#ifdef CL_HOST_TEST
+#include "live_hal_test.h"
+#else
 #include "main.h"
 #include "spi.h"
 #include "fdcan.h"
+#endif
 #include <string.h>
 #include <math.h>
 
@@ -18,7 +22,7 @@
 #define ESTOP 14u
 #define REPORTS 15u
 #define REPHASE 16u
-#define LIVE_CAPS 0x003eu /* fragmented/live/telemetry/TX-event/software-framing */
+#define LIVE_CAPS 0x007eu /* + guarded commissioning and fixed armed epoch */
 typedef struct {
     uint8_t valid,fault,mode,id;
     uint32_t stamp,count,enqueue,tx,action_seq,param_stamp,param_value;
@@ -28,16 +32,21 @@ typedef struct {
 typedef struct { uint8_t rx[2][96],tx[2][96]; } dma_buffers;
 /* Reserve SRAM3 first 1 KiB outside the project's DTCM/AXI linker regions.
    Do not allocate ZI here: startup clears ZI before the SRAM3 clock is enabled. */
+#ifdef CL_HOST_TEST
+static dma_buffers buffers; /* Host tests never touch a device/address. */
+#else
 #define buffers (*(dma_buffers *)0x30040000u)
+#endif
 static cl_context core;
 static volatile motor_sample motors[6];
 static DMA_HandleTypeDef dma_rx,dma_tx;
-static volatile uint8_t complete,spi_error,started,abort_done;
+static volatile uint8_t complete,spi_error,started,abort_done,active,tick_event;
 static volatile uint32_t rx_time,timer_time;
-static uint8_t bank,active,recovering,stop_pending;
+static uint8_t bank,recovering,stop_pending;
 static uint32_t recovery_at,partial_at,last_remaining=96,sync_at,sync_count,sync_error;
-static uint32_t prepared_at,committed_at,scheduled_at,dispatch_at,spi_errors,watchdogs,drops;
-static uint32_t arm_at,stop_at,tx_pending_at;
+static uint32_t prepared_at,committed_at,scheduled_at,dispatch_at,spi_errors,watchdogs;
+static volatile uint32_t drops;
+static uint32_t arm_at,stop_at,stop_started,tx_pending_at;
 static uint16_t armed,stop_mask,tx_pending,configured;
 static uint32_t tx_sequence[6],config_at[6];
 static uint8_t config_stage[6];
@@ -48,7 +57,22 @@ static void put32(uint8_t *p,uint32_t x) { p[0]=(uint8_t)x;p[1]=(uint8_t)(x>>8);
 static void put16(uint8_t *p,uint16_t x) { p[0]=(uint8_t)x;p[1]=(uint8_t)(x>>8); }
 static uint8_t id_at(unsigned i) { return (uint8_t)((core.board==0xa1?0x11:0x31)+(i/3)*16+i%3); }
 static FDCAN_HandleTypeDef *can_at(unsigned port) { return port==1?&hfdcan1:&hfdcan2; }
-static void latch(uint8_t fault) { cl_fault(&core,fault);core.state=CL_FAULT;core.fault=fault;stop_pending=1; }
+static void latch(uint8_t fault) {
+    if(core.state!=CL_FAULT) {
+        cl_fault(&core,fault);core.state=CL_FAULT;core.fault=fault;
+        if(fault==CL_WATCHDOG) watchdogs++;
+    }
+    stop_pending=1;
+}
+static motor_sample sample_at(unsigned i) {
+    motor_sample s;uint32_t mask=__get_PRIMASK();__disable_irq();
+    s=motors[i];__set_PRIMASK(mask);return s;
+}
+static void set_epoch(uint32_t tick) {
+    uint32_t mask=__get_PRIMASK();__disable_irq();
+    core.next_tick=tick;core.next_cycle=1;TIM2->CCR1=tick;
+    TIM2->SR=~TIM_SR_CC1IF;tick_event=0;__set_PRIMASK(mask);
+}
 
 static uint64_t boot_nonce(void) {
     uint32_t start,a,b;
@@ -102,6 +126,7 @@ static void drain_tx(void) {
         for(n=0;n<16 && (h->Instance->TXEFS&FDCAN_TXEFS_EFFL);n++) {
             unsigned i;uint32_t now;uint16_t ctr;
             if(HAL_FDCAN_GetTxEvent(h,&e)!=HAL_OK) { latch(CL_CAN_QUEUE);break; }
+            if(core.state==CL_FAULT) continue; /* cancelled/old events cannot revive an action */
             i=e.MessageMarker-1u;
             if(i>=6 || i/3+1!=port || !(tx_pending&(1u<<i)) || (uint8_t)e.Identifier!=id_at(i)) {
                 latch(CL_CAN_QUEUE);continue;
@@ -165,7 +190,7 @@ void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *h) { if(h==&hspi1) spi_error=1; }
 void HAL_SPI_AbortCpltCallback(SPI_HandleTypeDef *h) { if(h==&hspi1) abort_done=1; }
 void TIM2_IRQHandler(void) {
     uint32_t now,late;if(!(TIM2->SR&TIM_SR_CC1IF)) return;
-    TIM2->SR=~TIM_SR_CC1IF;now=us();timer_time=now;late=now-TIM2->CCR1;
+    TIM2->SR=~TIM_SR_CC1IF;now=us();timer_time=now;tick_event=1;late=now-TIM2->CCR1;
     TIM2->CCR1+=(late/20000u+1u)*20000u;
 }
 void cl_live_start(uint8_t board) {
@@ -212,9 +237,9 @@ static void make_reply(const cl_frame *request,uint8_t *out,uint32_t now) {
     cl_encode(out,&f);
 }
 static int special(const cl_frame *f,uint32_t now) {
-    unsigned i;uint32_t value;float centers[6];
+    unsigned i;uint32_t value;float centers[6];motor_sample s;
     if(f->flags!=CL_LIVE || f->board!=core.board) return CL_BAD_FRAME;
-    if(f->op==ESTOP) { latch(CL_NO_OUTPUT);return CL_OK; }
+    if(f->op==ESTOP) { if(f->length) return CL_BAD_FRAME;latch(CL_NO_OUTPUT);return CL_OK; }
     if(f->op==MOTOR || f->op==DIAG) return (f->length || f->part>=6)?CL_BAD_FRAME:CL_OK;
     if(f->op==SYNC) {
         uint64_t boot;if(f->length!=12) return CL_BAD_FRAME;memcpy(&boot,f->payload,8);
@@ -230,27 +255,41 @@ static int special(const cl_frame *f,uint32_t now) {
     }
     if(!core.session || f->session!=core.session || core.state==CL_FAULT) return CL_SESSION;
     if(f->op==REPHASE) {
-        if(armed || core.live_armed || f->length || (int32_t)(f->apply_us-now)<10000 || f->apply_us-now>200000) return CL_STATE;
-        core.next_tick=f->apply_us;core.next_cycle=1;TIM2->CCR1=core.next_tick;return CL_OK;
+        if(f->length || (int32_t)(f->apply_us-now)<6000 || f->apply_us-now>200000) return CL_STATE;
+        if(core.live_armed) {
+            int32_t adjustment=(int32_t)(f->apply_us-core.next_tick);uint32_t irq;
+            /* Discipline only the NEXT unprepared tick after complete CAN TX.
+               At most 50 us correction per 20 ms; never move a committed action. */
+            if(core.state!=CL_ACTIVE || f->cycle!=core.next_cycle || tx_pending ||
+               core.tx_mask!=core.selected_mask || adjustment < -50 || adjustment > 50) return CL_CLOCK;
+            irq=__get_PRIMASK();__disable_irq();core.next_tick=f->apply_us;
+            TIM2->CCR1=f->apply_us;TIM2->SR=~TIM_SR_CC1IF;tick_event=0;__set_PRIMASK(irq);return CL_OK;
+        }
+        if(armed) return CL_STATE;
+        set_epoch(f->apply_us);return CL_OK;
     }
     if(f->op==CONFIG || f->op==PARAM) {
         if(armed || f->length!=8 || f->payload[0]>=6) return CL_STATE;
-        i=f->payload[0];value=get32(f->payload+4);
+        i=f->payload[0];value=get32(f->payload+4);s=sample_at(i);
         if(f->op==PARAM) return command(i,0x11,(uint16_t)(f->payload[2]|f->payload[3]<<8),0)?CL_CAN_QUEUE:CL_OK;
         /* Fixed bench cap only: stop, motion mode, 0.5 Nm, 100 ms device watchdog.
            Each separate write/read is bounded and must be explicitly requested. */
         if(f->payload[1]==0) { configured&=(uint16_t)~(1u<<i);config_stage[i]=0;return command(i,4,0,0)?CL_CAN_QUEUE:CL_OK; }
-        if(!motors[i].valid || motors[i].mode!=0 || now-motors[i].stamp>60000) return CL_HEALTH;
-        if(f->payload[1]==1) return command(i,0x12,0x7005,0)?CL_CAN_QUEUE:CL_OK;
-        if(f->payload[1]==2) { config_stage[i]=1;config_at[i]=now;return command(i,0x12,0x700b,0x3f000000)?CL_CAN_QUEUE:CL_OK; }
+        if(!s.valid || s.mode!=0 || now-s.stamp>60000) return CL_HEALTH;
+        if(f->payload[1]==1) { config_stage[i]=3;config_at[i]=now;return command(i,0x12,0x7005,0)?CL_CAN_QUEUE:CL_OK; }
+        if(f->payload[1]==2) {
+            if(config_stage[i]!=3 || s.param_index!=0x7005 || (int32_t)(s.param_stamp-config_at[i])<0 ||
+               (s.param_value&255u)!=0) return CL_COMMAND;
+            config_stage[i]=1;config_at[i]=now;return command(i,0x12,0x700b,0x3f000000)?CL_CAN_QUEUE:CL_OK;
+        }
         if(f->payload[1]==3) {
-            if(config_stage[i]!=1 || motors[i].param_index!=0x700b || motors[i].param_stamp<config_at[i] ||
-               motors[i].param_value!=0x3f000000) return CL_COMMAND;
+            if(config_stage[i]!=1 || s.param_index!=0x700b || (int32_t)(s.param_stamp-config_at[i])<0 ||
+               s.param_value!=0x3f000000) return CL_COMMAND;
             config_stage[i]=2;config_at[i]=now;return command(i,0x12,0x7028,2000)?CL_CAN_QUEUE:CL_OK;
         }
         if(f->payload[1]==4) {
-            if(config_stage[i]!=2 || motors[i].param_index!=0x7028 || motors[i].param_stamp<config_at[i] ||
-               motors[i].param_value!=2000) return CL_COMMAND;
+            if(config_stage[i]!=2 || s.param_index!=0x7028 || (int32_t)(s.param_stamp-config_at[i])<0 ||
+               s.param_value!=2000) return CL_COMMAND;
             configured|=(uint16_t)(1u<<i);return CL_OK;
         }
         return CL_BAD_FRAME;
@@ -261,8 +300,8 @@ static int special(const cl_frame *f,uint32_t now) {
         mask=(uint16_t)(f->payload[0]|f->payload[1]<<8);
         if(mask>63 || (mask&configured)!=mask || core.feedback_mask!=63 || core.bus_off ||
            (int32_t)(core.next_tick-now)<10000) return CL_HEALTH;
-        for(i=0;i<6;i++) { centers[i]=motors[i].q;if(mask&(1u<<i)) {
-            if(motors[i].mode!=0 || now-motors[i].stamp>30000 || fabsf(motors[i].v)>.1f) return CL_HEALTH;
+        for(i=0;i<6;i++) { s=sample_at(i);centers[i]=s.q;if(mask&(1u<<i)) {
+            if(s.mode!=0 || now-s.stamp>30000 || fabsf(s.v)>.1f) return CL_HEALTH;
         }}
         if(cl_live_arm(&core,mask,centers)) return CL_STATE;
         armed=mask;arm_at=now;stop_mask=0;
@@ -271,9 +310,9 @@ static int special(const cl_frame *f,uint32_t now) {
     return CL_BAD_FRAME;
 }
 static void service_stop(uint32_t now) {
-    unsigned i;if(!stop_pending) return;
+    unsigned i;motor_sample s;if(!stop_pending) return;
     if(!stop_at) {
-        stop_at=now;
+        stop_at=stop_started=now;stop_mask=0;
         (void)HAL_FDCAN_AbortTxRequest(&hfdcan1,0xffffu);(void)HAL_FDCAN_AbortTxRequest(&hfdcan2,0xffffu);
         tx_pending=0;
     }
@@ -284,14 +323,17 @@ static void service_stop(uint32_t now) {
             if(!command(i,4,0,0)) stop_mask|=(uint16_t)(1u<<i);
         }
     }
-    for(i=0;i<6;i++) if((armed&(1u<<i)) &&
-        (!motors[i].valid || motors[i].mode!=0 || now-motors[i].stamp>30000)) return;
+    for(i=0;i<6;i++) if(armed&(1u<<i)) {
+        s=sample_at(i);
+        if(!(stop_mask&(1u<<i)) || !s.valid || s.mode!=0 || now-s.stamp>30000 ||
+           (int32_t)(s.stamp-stop_started)<=0) return;
+    }
     /* Stopped feedback, not enqueue, ends retries. A broken CAN bus stays latched. */
     armed=0;core.live_armed=0;stop_pending=0;stop_at=0;configured=0;
 }
 void cl_live_poll(void) {
     unsigned i;uint16_t mask=0;uint32_t stamps[6],now,primask,previous;
-    uint8_t off=0;FDCAN_ProtocolStatusTypeDef ps;
+    uint8_t off=0,event;FDCAN_ProtocolStatusTypeDef ps;
     primask=__get_PRIMASK();__disable_irq();
     for(i=0;i<6;i++) { stamps[i]=motors[i].stamp;if(motors[i].valid) mask|=(uint16_t)(1u<<i); }
     __set_PRIMASK(primask);now=us();
@@ -305,10 +347,14 @@ void cl_live_poll(void) {
            (core.has_active && now-arm_at>80000 && motors[i].mode!=2)) latch(CL_HEALTH);
     }
     if(core.live_armed && !core.has_active && now-arm_at>100000) latch(CL_WATCHDOG);
-    cl_tick(&core,now,enqueue,0);
+    primask=__get_PRIMASK();__disable_irq();event=tick_event;tick_event=0;__set_PRIMASK(primask);
+    now=us(); /* dispatch/lateness timestamp excludes time already spent draining CAN */
+    /* Health/deadlines are checked continuously; dispatch is released by TIM2. */
+    if((int32_t)(now-core.next_tick)<0 || event) cl_tick(&core,now,enqueue,0);
     if(core.dispatched!=previous) { dispatch_at=now;scheduled_at=core.apply_us; }
-    if(core.state==CL_FAULT && !stop_pending && armed) {
-        if(core.fault==CL_WATCHDOG) watchdogs++;stop_pending=1;
+    if(core.state==CL_FAULT && !stop_pending && core.live_armed) {
+        if(core.fault==CL_WATCHDOG) watchdogs++;
+        stop_pending=1;
     }
     service_stop(now);
     if(active) {
@@ -324,21 +370,25 @@ void cl_live_poll(void) {
         active=complete=0;recovery_at=us();
         sync_count=0;
     }
-    if(recovering) { if(recovering==2 || !abort_done || now-recovery_at<3000) return;recovering=0; }
+    if(recovering) { if(recovering==2 || !abort_done || us()-recovery_at<3000) return;recovering=0; }
     if(complete) {
         cl_frame f;int error;complete=0;__DMB();error=cl_decode(&f,buffers.rx[bank],96);
         if(!error) {
+            core.request_seq=f.seq;core.last_rx_us=rx_time;
             if(f.op<=CL_DISARM) {
                 if(f.op==CL_DISARM && (armed || stop_pending)) { latch(CL_NO_OUTPUT);error=CL_STATE; }
                 else error=cl_receive(&core,buffers.rx[bank],96,rx_time);
             } else error=special(&f,rx_time);
             if(!error && f.op==CL_PREPARE && core.state==CL_PREPARED) prepared_at=us();
             if(!error && f.op==CL_COMMIT) committed_at=us();
-            if(!error && f.op==CL_OPEN) TIM2->CCR1=core.next_tick;
+            if(!error && f.op==CL_OPEN) set_epoch(core.next_tick);
         }
         if(error) { latch((uint8_t)error);if(error==CL_BAD_FRAME) spi_error=1; }
         bank^=1;
-        if(error) cl_response(&core,buffers.tx[bank],us());
+        if(error) {
+            cl_frame reply;cl_response(&core,buffers.tx[bank],us());cl_decode(&reply,buffers.tx[bank],96);
+            put16(reply.payload+10,LIVE_CAPS);cl_encode(buffers.tx[bank],&reply);
+        }
         else make_reply(&f,buffers.tx[bank],us());
     }
     if(!active && !recovering) {

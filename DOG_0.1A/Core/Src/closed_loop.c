@@ -100,7 +100,7 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
     if(error) return fail(c,error);
     if(f.board!=c->board) return fail(c,CL_BAD_FRAME);
     c->request_seq=f.seq;c->last_rx_us=now;
-    /* No caller can remove the shadow-only interlock, including an OPEN flag. */
+    /* Wire flags must match the explicitly selected firmware mode. */
     if(f.flags!=c->wire_flags) return fail(c,CL_NO_OUTPUT);
     if(f.op==CL_HELLO || f.op==CL_STATUS) {
         if(f.length || f.parts || f.part) return fail(c,CL_BAD_FRAME);
@@ -138,7 +138,7 @@ int cl_receive(cl_context *c,const uint8_t *data,size_t size,uint32_t now) {
     if(!healthy(c,now)) return fail(c,CL_HEALTH);
     if(f.cycle!=c->next_cycle || f.apply_us!=c->next_tick ||
        !newer(f.deadline_us,now) || !newer(f.apply_us,f.deadline_us) ||
-       f.apply_us-f.deadline_us<100u) return fail(c,CL_DEADLINE);
+       f.apply_us-f.deadline_us<100u) { c->missed++;return fail(c,CL_DEADLINE); }
     if(f.op==CL_PREPARE) {
         if(f.parts!=2 || f.part>1 || f.length!=39) return fail(c,CL_BAD_FRAME);
         if(c->state==CL_PREPARING) {
@@ -171,7 +171,7 @@ void cl_tick(cl_context *c,uint32_t now,cl_shadow_enqueue enqueue,void *user) {
     if(c->wire_flags==CL_LIVE && !c->live_armed) return;
     if(!healthy(c,now)) { (void)fail(c,CL_HEALTH);return; }
     if((c->state==CL_PREPARING || c->state==CL_PREPARED) && due(now,c->deadline_us)) {
-        (void)fail(c,CL_DEADLINE);return;
+        c->missed++;(void)fail(c,CL_DEADLINE);return;
     }
     if(c->has_active && now-c->last_dispatch_us>=c->watchdog_us) {
         /* A new committed frame may refresh ONLY after actual shadow dispatch below. */

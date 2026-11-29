@@ -1,6 +1,6 @@
 #ifndef CLOSED_LOOP_H
 #define CLOSED_LOOP_H
-/* Portable shadow-only v2 core. No HAL, heap, motor enable, or live CAN output. */
+/* Portable v2 transaction core. Physical output is supplied only by an adapter. */
 #include <stdint.h>
 #include <stddef.h>
 #define CL_FRAME_SIZE 96u
@@ -43,7 +43,7 @@ typedef struct {
     float center[6];
 } cl_context;
 
-/* This callback is a SIMULATED queue only. No physical adapter is shipped. */
+/* Returns enqueue evidence only; the adapter must separately report CAN TX. */
 typedef int (*cl_shadow_enqueue)(void *, uint8_t, uint32_t, const uint8_t *);
 uint32_t cl_crc32(const uint8_t *, size_t);
 int cl_decode(cl_frame *, const uint8_t *, size_t);
