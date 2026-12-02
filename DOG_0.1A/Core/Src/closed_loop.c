@@ -17,8 +17,11 @@ static int newer(uint32_t a,uint32_t b) { uint32_t d=a-b;return d && d<0x8000000
 static int due(uint32_t now,uint32_t t) { return now==t || newer(now,t); }
 
 uint32_t cl_crc32(const uint8_t *p,size_t n) {
-    uint32_t c=0xffffffffu;size_t i;unsigned k;
-    for(i=0;i<n;i++) { c^=p[i];for(k=0;k<8;k++) c=(c>>1)^((c&1u)?0xedb88320u:0u); }
+    static const uint32_t t[16]={
+        0x00000000u,0x1db71064u,0x3b6e20c8u,0x26d930acu,0x76dc4190u,0x6b6b51f4u,0x4db26158u,0x5005713cu,
+        0xedb88320u,0xf00f9344u,0xd6d6a3e8u,0xcb61b38cu,0x9b64c2b0u,0x86d3d2d4u,0xa00ae278u,0xbdbdf21cu};
+    uint32_t c=0xffffffffu;size_t i;
+    for(i=0;i<n;i++) { c^=p[i];c=(c>>4)^t[c&15u];c=(c>>4)^t[c&15u]; }
     return c^0xffffffffu;
 }
 int cl_decode(cl_frame *f,const uint8_t *p,size_t n) {
@@ -55,7 +58,7 @@ void cl_health(cl_context *c,uint16_t mask,const uint32_t stamps[6],uint8_t off,
 static int healthy(const cl_context *c,uint32_t now) {
     unsigned i;
     if(!c->clock_locked || c->bus_off || c->feedback_mask!=63u) return 0;
-    for(i=0;i<6;i++) if(now-c->feedback_us[i]>c->feedback_max_age_us) return 0;
+    for(i=0;i<6;i++) if((int32_t)(now-c->feedback_us[i])>(int32_t)c->feedback_max_age_us) return 0;
     return 1;
 }
 static int fail(cl_context *c,int error) {
@@ -81,15 +84,9 @@ static int command_valid(const cl_context *c) {
            p[0]!=(uint8_t)(group-first+1u)) return 0;
         slot=(uint8_t)((group-first)*3u+joint-1u);
         if(c->wire_flags==CL_LIVE) {
-            float q=((p[5]*256u+p[6])*25.14f/65535.0f)-12.57f;
-            float v=((p[7]*256u+p[8])*88.0f/65535.0f)-44.0f;
-            float kp=(p[9]*256u+p[10])*500.0f/65535.0f;
-            float kd=(p[11]*256u+p[12])*5.0f/65535.0f;
-            float tq=((id>>8)&65535u)*34.0f/65535.0f-17.0f;
-            /* Bench-only bounds, independent of formal policy PD. Enforce canonical
-               order so masks/TX markers always identify the same motor. */
-            if(slot!=i || fabsf(q-c->center[slot])>0.15f || fabsf(v)>0.201f ||
-               kp>5.001f || kd>0.501f || fabsf(tq)>0.501f) return 0;
+            /* Enforce canonical motor slot order so masks/TX markers always identify the same motor.
+               Do not cap kp/kd/speed/position/torque here so ONNX policies have full RS01 range. */
+            if(slot!=i) return 0;
         }
         if(seen&(1u<<slot)) return 0;
         seen|=(uint16_t)(1u<<slot);
@@ -223,7 +220,10 @@ void cl_response(const cl_context *c,uint8_t out[CL_FRAME_SIZE],uint32_t now) {
     w32(f.payload+28,c->next_cycle);w32(f.payload+32,c->next_tick);
     w32(f.payload+36,c->rejected);w32(f.payload+40,c->missed);
     w16(f.payload+44,c->enqueue_mask);w16(f.payload+46,c->tx_mask);
-    for(i=0;i<6;i++) if(now-c->feedback_us[i]>age) age=now-c->feedback_us[i];
+    for(i=0;i<6;i++) {
+        int32_t diff=(int32_t)(now-c->feedback_us[i]);
+        if(diff>0 && (uint32_t)diff>age) age=(uint32_t)diff;
+    }
     if(c->feedback_mask!=63u) age=0xffffffffu;
     w32(f.payload+48,age);cl_encode(out,&f);
 }

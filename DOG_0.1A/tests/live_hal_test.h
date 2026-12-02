@@ -15,13 +15,17 @@ typedef struct { uint32_t Identifier,IdType,TxFrameType,DataLength,ErrorStateInd
 typedef struct { uint32_t Identifier,MessageMarker,TxTimestamp; } FDCAN_TxEventFifoTypeDef;
 typedef struct { uint32_t BusOff; } FDCAN_ProtocolStatusTypeDef;
 typedef struct { uint32_t Request,Direction,PeriphInc,MemInc,PeriphDataAlignment,MemDataAlignment,Mode,Priority,FIFOMode; } DmaInit;
-typedef struct { int Instance;DmaInit Init;uint32_t left; } DMA_HandleTypeDef;
-typedef struct { DMA_HandleTypeDef *hdmarx,*hdmatx; } SPI_HandleTypeDef;
+typedef struct { int Instance;DmaInit Init;uint32_t left,State; } DMA_HandleTypeDef;
+typedef struct { DMA_HandleTypeDef *hdmarx,*hdmatx;uint32_t State; } SPI_HandleTypeDef;
 typedef struct { uint32_t Enable,Number,BaseAddress,Size,TypeExtField,AccessPermission,DisableExec,IsShareable,IsCacheable,IsBufferable; } MPU_Region_InitTypeDef;
 static TestCan can_regs[2];
 static FDCAN_HandleTypeDef hfdcan1={&can_regs[0]},hfdcan2={&can_regs[1]};
 static SPI_HandleTypeDef hspi1;
 #define HAL_OK 0
+#define HAL_DMA_STATE_READY 1
+#define HAL_DMA_STATE_BUSY 2
+#define HAL_DMA_STATE_ERROR 4
+#define HAL_SPI_STATE_READY 1
 #define RCC_FLAG_HSI48RDY 1
 #define RCC_RNGCLKSOURCE_HSI48 0
 #define RNG_CR_RNGEN 1
@@ -93,7 +97,10 @@ static SPI_HandleTypeDef hspi1;
 #define HAL_MPU_Enable(x) ((void)(x))
 #define HAL_NVIC_SetPriority(a,b,c) ((void)0)
 #define HAL_NVIC_EnableIRQ(a) ((void)0)
-#define HAL_DMA_Init(x) 0
+#define HAL_NVIC_DisableIRQ(a) ((void)0)
+#define HAL_NVIC_ClearPendingIRQ(a) ((void)0)
+static int HAL_DMA_Init(DMA_HandleTypeDef *d) { d->State=HAL_DMA_STATE_READY;return 0; }
+static int HAL_DMA_Abort(DMA_HandleTypeDef *d) { if(d->State!=HAL_DMA_STATE_BUSY) return 1;d->State=HAL_DMA_STATE_READY;return 0; }
 #define HAL_DMA_IRQHandler(x) ((void)(x))
 #define HAL_SPI_IRQHandler(x) ((void)(x))
 #define Error_Handler() abort()
@@ -123,8 +130,10 @@ static int HAL_FDCAN_GetProtocolStatus(FDCAN_HandleTypeDef *h,FDCAN_ProtocolStat
 static int HAL_FDCAN_ConfigTimestampCounter(FDCAN_HandleTypeDef *h,int v) { (void)h;(void)v;return 0; }
 static int HAL_FDCAN_EnableTimestampCounter(FDCAN_HandleTypeDef *h,int v) { (void)h;(void)v;return 0; }
 static int HAL_FDCAN_AbortTxRequest(FDCAN_HandleTypeDef *h,uint32_t m) { (void)h;(void)m;return 0; }
-void HAL_SPI_AbortCpltCallback(SPI_HandleTypeDef *);
-static int HAL_SPI_Abort_IT(SPI_HandleTypeDef *h) { HAL_SPI_AbortCpltCallback(h);return 0; }
+/* Worst case of the real HAL: once RXDMAEN is clear it no longer aborts the RX stream. */
+static int HAL_SPI_Abort(SPI_HandleTypeDef *h) { h->State=HAL_SPI_STATE_READY;return 0; }
+/* Like the real HAL, a stream that is not READY refuses the next transfer. */
 static int HAL_SPI_TransmitReceive_DMA(SPI_HandleTypeDef *h,uint8_t *tx,uint8_t *rx,unsigned n) {
-    (void)h;(void)tx;(void)rx;(void)n;return 0;
+    (void)tx;(void)rx;(void)n;
+    return h->hdmarx->State!=HAL_DMA_STATE_READY || h->hdmatx->State!=HAL_DMA_STATE_READY;
 }

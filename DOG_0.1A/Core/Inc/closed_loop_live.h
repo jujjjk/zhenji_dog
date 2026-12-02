@@ -2,7 +2,10 @@
 #define CLOSED_LOOP_LIVE_H
 #include <stdint.h>
 #ifndef CL_LIVE_BENCH
-#define CL_LIVE_BENCH 0
+/* Default to the live LZC2 bench path; startup remains disarmed.
+ * Select A/B with BOARD_IS_A in main.c. Define CL_LIVE_BENCH=0
+ * explicitly when rebuilding firmware for the legacy NX service. */
+#define CL_LIVE_BENCH 1
 #endif
 #if CL_LIVE_BENCH
 void cl_live_start(uint8_t board);

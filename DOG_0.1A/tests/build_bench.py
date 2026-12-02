@@ -5,6 +5,7 @@ import struct
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--uv4',required=True);p.add_argument('--output',required=True)
+    p.add_argument('--modes',nargs='+',choices=('live','legacy'),default=['live','legacy'])
     a=p.parse_args();source=Path(__file__).resolve().parents[1];out=Path(a.output).resolve();out.mkdir(parents=True,exist_ok=True)
     temp=Path(tempfile.mkdtemp(prefix='lzc2_stage2_build_'))/'DOG_0.1A'
     shutil.copytree(source,temp,ignore=shutil.ignore_patterns('Objects','Listings','*.o','*.axf','*.hex','*.bin','*.map','*.lst','*.crf','*.d','__pycache__'))
@@ -15,7 +16,7 @@ def main():
     if not fromelf.is_file():raise RuntimeError('ARMCC fromelf required to produce verified flash BIN')
     manifest={'source':str(source),'temporary_build':str(temp),'builds':{}}
     manifest['source_sha256']={str(x.relative_to(source)):hashlib.sha256(x.read_bytes()).hexdigest() for x in source.rglob('*') if x.suffix in ('.c','.h','.uvprojx') and x.is_file()}
-    for mode in ('live','legacy'):
+    for mode in a.modes:
         for board in ('a','b'):
             tag=mode+'_'+board
             defines='USE_HAL_DRIVER,STM32H750xx,BOARD_IS_A='+str(int(board=='a'))+',CL_LIVE_BENCH='+str(int(mode=='live'))

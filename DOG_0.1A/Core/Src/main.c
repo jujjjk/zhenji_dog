@@ -41,7 +41,7 @@
 
 /* USER CODE BEGIN PD */
 #ifndef BOARD_IS_A
-#define BOARD_IS_A              0
+#define BOARD_IS_A              1
 #endif
 #define MASTER_CAN_ID           0x00FD
 
@@ -99,7 +99,7 @@ uint8_t txbuff[SPI_FRAME_LEN] = {0};
 
 /* USER CODE END PM */
 
-/* Private variables ---------------------------------------------------------*/
+/* Private variables --------------------------------------	1Q1	-------------------*/
 
 /* USER CODE BEGIN PV */
 
