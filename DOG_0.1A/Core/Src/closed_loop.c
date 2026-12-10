@@ -48,8 +48,8 @@ size_t cl_context_size(void) { return sizeof(cl_context); }
 void cl_init(cl_context *c,uint8_t board,uint64_t boot) {
     memset(c,0,sizeof(*c));c->board=board;c->boot=boot;
     c->wire_flags=CL_SHADOW;c->selected_mask=63;
-    c->watchdog_us=2u*CL_PERIOD_US+CL_WATCHDOG_GRACE_US;
-    c->feedback_max_age_us=60000;c->lateness_us=CL_DISPATCH_LATENESS_US;
+    c->watchdog_us=CL_WATCHDOG_PERIODS*CL_PERIOD_US+CL_WATCHDOG_GRACE_US;
+    c->feedback_max_age_us=150000;c->lateness_us=CL_DISPATCH_LATENESS_US;
 }
 void cl_health(cl_context *c,uint16_t mask,const uint32_t stamps[6],uint8_t off,uint8_t locked) {
     c->feedback_mask=mask;c->bus_off=off;c->clock_locked=locked;

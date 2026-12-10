@@ -68,7 +68,7 @@ static void watchdog_tests(void) {
             cl_tick(&c,now,queued,0);assert(sends==6); /* never duplicate dispatch */
         }
         missed_period(&c,base,(uint8_t)mode);committed_current(&c);
-        cl_tick(&c,base+41001u,queued,0);
+        cl_tick(&c,base+43001u,queued,0);
         assert(c.state==CL_FAULT && c.fault==CL_DEADLINE && !sends);
         assert(c.last_dispatch_us==base && c.dispatched==1);
 
@@ -76,10 +76,13 @@ static void watchdog_tests(void) {
         cl_tick(&c,base+39999u,queued,0);assert(c.state==CL_HOLD);
         cl_tick(&c,base+40000u,queued,0);
         assert(c.state==CL_HOLD && c.missed==2 && !sends && c.last_dispatch_us==base);
-        cl_tick(&c,base+44999u,queued,0);assert(c.state==CL_HOLD && !sends);
-        cl_tick(&c,base+45000u,queued,0);
+        cl_tick(&c,base+60000u,queued,0);assert(c.state==CL_HOLD && c.missed==3 && !sends);
+        cl_tick(&c,base+80000u,queued,0);assert(c.state==CL_HOLD && c.missed==4 && !sends);
+        cl_tick(&c,base+100000u,queued,0);assert(c.state==CL_HOLD && c.missed==5 && !sends);
+        cl_tick(&c,base+104999u,queued,0);assert(c.state==CL_HOLD && !sends);
+        cl_tick(&c,base+105000u,queued,0);
         assert(c.state==CL_FAULT && c.fault==CL_WATCHDOG && !sends);
-        cl_tick(&c,base+45001u,queued,0);assert(c.state==CL_FAULT && !sends);
+        cl_tick(&c,base+105001u,queued,0);assert(c.state==CL_FAULT && !sends);
 
         missed_period(&c,base,(uint8_t)mode);committed_current(&c);
         c.next_tick+=50;c.apply_us+=50; /* small phase adjustment must not fault at 40 ms */
@@ -96,15 +99,15 @@ static void watchdog_tests(void) {
         assert(c.fault==CL_STATE && !sends);
 
         missed_period(&c,base,(uint8_t)mode);
-        c.next_tick+=20000;committed_current(&c);
-        cl_tick(&c,base+44999u,queued,0);assert(c.state==CL_COMMITTED && !sends);
-        cl_tick(&c,base+45000u,queued,0);assert(c.fault==CL_WATCHDOG && !sends);
-        cl_tick(&c,base+60000u,queued,0); /* even exact tick cannot revive old output */
+        c.next_tick+=80000;committed_current(&c);
+        cl_tick(&c,base+104999u,queued,0);assert(c.state==CL_COMMITTED && !sends);
+        cl_tick(&c,base+105000u,queued,0);assert(c.fault==CL_WATCHDOG && !sends);
+        cl_tick(&c,base+120000u,queued,0); /* even exact tick cannot revive old output */
         assert(c.fault==CL_WATCHDOG && !sends);
 
         missed_period(&c,base,(uint8_t)mode);
-        c.next_tick=base+45000u;committed_current(&c);
-        cl_tick(&c,base+45000u,queued,0); /* no COMMIT exception at hard timeout */
+        c.next_tick=base+105000u;committed_current(&c);
+        cl_tick(&c,base+105000u,queued,0); /* no COMMIT exception at hard timeout */
         assert(c.fault==CL_WATCHDOG && c.last_dispatch_us==base && !sends);
 
         missed_period(&c,base,(uint8_t)mode);committed_current(&c);

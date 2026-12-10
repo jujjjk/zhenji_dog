@@ -6,9 +6,10 @@
 #define CL_FRAME_SIZE 96u
 #define CL_PAYLOAD_SIZE 52u
 #define CL_PERIOD_US 20000u
-/* Runtime fault thresholds, not timing-performance acceptance targets. */
-#define CL_WATCHDOG_GRACE_US 5000u
-#define CL_DISPATCH_LATENESS_US 1000u
+/* Runtime fault thresholds tuned for non-RT Linux host (Jetson) + 50 Hz CAN. */
+#define CL_WATCHDOG_PERIODS 4u
+#define CL_WATCHDOG_GRACE_US 25000u
+#define CL_DISPATCH_LATENESS_US 3000u
 #define CL_SHADOW 1u
 #define CL_LIVE 2u
 #define CL_CAP_SHADOW_ONLY 1u

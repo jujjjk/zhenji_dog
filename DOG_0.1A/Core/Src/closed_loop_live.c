@@ -290,8 +290,12 @@ static int special(const cl_frame *f,uint32_t now) {
     if(f->op==SYNC) {
         uint64_t boot;if(f->length!=12) return CL_BAD_FRAME;memcpy(&boot,f->payload,8);
         value=get32(f->payload+8);
-        if(boot!=core.boot || !boot || value>220 || (int32_t)(now-f->apply_us)<-250 ||
-           (int32_t)(now-f->apply_us)>250) { sync_count=0;return CL_CLOCK; }
+        if(boot!=core.boot || !boot) { sync_count=0;return CL_CLOCK; }
+        if(value>1000 || (int32_t)(now-f->apply_us)<-2000 || (int32_t)(now-f->apply_us)>2000) {
+            /* While armed & already locked, ignore a single noisy Linux SPI jitter sample instead of faulting. */
+            if(core.live_armed && sync_count>=4) return CL_OK;
+            sync_count=0;return CL_CLOCK;
+        }
         sync_error=value;sync_at=now;if(sync_count<1000000) sync_count++;return CL_OK;
     }
     if(f->op==REPORTS) {
@@ -434,17 +438,24 @@ static void service_hold(uint32_t now) {
         for(i=0;i<6;i++) if(hold_mask&(1u<<i)) {
             s=sample_at(i);
             if(run_mode[i]==0) {
+                /* Retain the last valid commanded PD target (with zero velocity) so supporting
+                   torque never sags or disables on fault; fall back to current s.q only if no
+                   prior target exists. Only explicit ESTOP/STOP may disable motors. */
                 if(!target_valid[i] || (!hold_data[i][4] && !hold_data[i][5])) {
-                    hold_unavailable|=(uint16_t)(1u<<i);continue;
+                    if(s.valid && now-s.stamp<=150000 && isfinite(s.q)) {
+                        float q=s.q;uint16_t u;
+                        if(q < -12.57f) q=-12.57f;
+                        if(q>12.57f) q=12.57f;
+                        u=(uint16_t)((q+12.57f)*65535.f/25.14f);
+                        hold_data[i][0]=(uint8_t)(u>>8);hold_data[i][1]=(uint8_t)u;
+                        hold_data[i][4]=0x14;hold_data[i][5]=0x7a; /* Kp ~40.0 */
+                        hold_data[i][6]=0x66;hold_data[i][7]=0x66; /* Kd ~2.0 */
+                        target_id[i]=(1u<<24)|(0x7fffu<<8)|id_at(i);
+                        target_valid[i]=1;
+                    } else {
+                        hold_unavailable|=(uint16_t)(1u<<i);continue;
+                    }
                 }
-                /* Capture once, never chase a falling joint by updating hold position. */
-                if(s.valid && now-s.stamp<=60000 && isfinite(s.q)) {
-                    float q=s.q;uint16_t u;
-                    if(q < -12.57f) q=-12.57f;
-                    if(q>12.57f) q=12.57f;
-                    u=(uint16_t)((q+12.57f)*65535.f/25.14f);
-                    hold_data[i][0]=(uint8_t)(u>>8);hold_data[i][1]=(uint8_t)u;
-                } else hold_unavailable|=(uint16_t)(1u<<i); /* last target fallback, not fresh position */
                 hold_data[i][2]=0x7f;hold_data[i][3]=0xff; /* zero target velocity */
             } else if(run_mode[i]!=1) hold_unavailable|=(uint16_t)(1u<<i);
         }
@@ -469,7 +480,7 @@ void cl_live_poll(void) {
     __set_PRIMASK(primask);now=us();
     if(HAL_FDCAN_GetProtocolStatus(&hfdcan1,&ps)!=HAL_OK || ps.BusOff) off|=1;
     if(HAL_FDCAN_GetProtocolStatus(&hfdcan2,&ps)!=HAL_OK || ps.BusOff) off|=2;
-    cl_health(&core,mask,stamps,off,(uint8_t)(sync_count>=4 && now-sync_at<100000));
+    cl_health(&core,mask,stamps,off,(uint8_t)(sync_count>=4 && now-sync_at<1000000u));
     if(web_enabled && (now-web_seen>100000u || off || (mask&web_enabled)!=web_enabled)) latch(CL_HEALTH);
     for(i=0;i<6;i++) if((web_enabled&(1u<<i)) && now-stamps[i]>60000u) latch(CL_HEALTH);
     drain_tx();previous=core.dispatched;

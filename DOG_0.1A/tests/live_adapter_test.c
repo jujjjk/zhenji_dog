@@ -139,7 +139,7 @@ static void test_rx_fault_timestamp_and_debug_can(void) {
         cl_tick(&core,1000,enqueue,0);
         assert(core.state==CL_READY && core.fault==0);
         /* Genuine stale feedback (>60 ms) still latches CL_HEALTH (7). */
-        stamps[5]=1000-60001u;
+        stamps[5]=1000-150001u;
         cl_health(&core,63,stamps,0,1);
         cl_tick(&core,1000,enqueue,0);
         assert(core.state==CL_FAULT && core.fault==CL_HEALTH);
@@ -171,9 +171,9 @@ static void test_fault_holds_without_disable(uint8_t board) {
     assert((sent[sent_count-1].h.Identifier>>24)==0x12);
     assert(sent[sent_count-1].data[0]==0x24 && get32(sent[sent_count-1].data+4)==0);
     f.op=WEB_HEARTBEAT;assert(special(&f,103000)==CL_STATE); /* cannot auto-resume */
-    reset_board(board);web_enabled=1;target_valid[0]=0;
+    reset_board(board);web_enabled=1;target_valid[0]=0;motors[0].valid=0;
     latch(CL_BAD_FRAME);service_hold(1000);
-    assert(hold_unavailable==1 && sent_count==0); /* no fabricated support target */
+    assert(hold_unavailable==1 && sent_count==0); /* invalid feedback cannot fabricate support target */
 }
 int main(void) {
     test_fault_holds_without_disable(0xa1);test_fault_holds_without_disable(0xb1);
